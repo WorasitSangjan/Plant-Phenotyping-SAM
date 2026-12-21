@@ -10,9 +10,10 @@ from typing import Dict, List, Tuple
 class Config:
     """Project configuration"""
     
-    # Paths
-    DATA_DIR = Path("/mnt/user-data/uploads")
-    OUTPUT_DIR = Path("/mnt/user-data/outputs")
+    # Paths (relative to project root)
+    _ROOT = Path(__file__).parent
+    DATA_DIR = _ROOT / "images"
+    OUTPUT_DIR = _ROOT / "outputs"
     
     # Image settings
     RGB_PATTERN = "rgb_*.jpg"
@@ -38,31 +39,50 @@ class Config:
         """Create output directory if it doesn't exist"""
         Config.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
+    @staticmethod
+    def get_device() -> str:
+        """Return best available device: cuda > mps (Apple Silicon) > cpu"""
+        import torch
+        if torch.cuda.is_available():
+            return "cuda"
+        if torch.backends.mps.is_available():
+            return "mps"
+        return "cpu"
 
-def save_pot_centers(pot_centers: Dict[str, List[Tuple[int, int]]], 
-                      filepath: Path):
-    """Save pot center coordinates to JSON"""
-    # Convert tuples to lists for JSON serialization
-    data = {
-        image_name: [list(coord) for coord in coords]
-        for image_name, coords in pot_centers.items()
-    }
+
+def save_pot_centers_v2(data: dict, filepath: Path):
+    """
+    Save per-image pot data (v2 format) to JSON.
+
+    Format per image:
+      {
+        "rows": 4, "cols": 8,
+        "centers": [[x,y], null, [x,y], ...],   # rows*cols slots
+        "color_pad": [[x1,y1],[x2,y2],[x3,y3],[x4,y4]] or null
+      }
+    """
     with open(filepath, 'w') as f:
         json.dump(data, f, indent=2)
     print(f"Saved pot centers to {filepath}")
 
 
-def load_pot_centers(filepath: Path) -> Dict[str, List[Tuple[int, int]]]:
-    """Load pot center coordinates from JSON"""
+def load_pot_centers_v2(filepath: Path) -> dict:
+    """Load v2 pot center JSON. Returns raw dict as-is."""
     with open(filepath, 'r') as f:
         data = json.load(f)
-    # Convert lists back to tuples
-    pot_centers = {
-        image_name: [tuple(coord) for coord in coords]
-        for image_name, coords in data.items()
-    }
     print(f"Loaded pot centers from {filepath}")
-    return pot_centers
+    return data
+
+
+def get_grid_centers(image_data: dict) -> list:
+    """
+    Extract ordered list of pot centers from a v2 image entry.
+
+    Returns list of (x, y) tuples or None for empty positions.
+    Index = plant_id - 1.
+    """
+    centers = image_data.get('centers', [])
+    return [tuple(c) if c is not None else None for c in centers]
 
 
 def calculate_pixel_to_cm2_scale(calibration_target_size_pixels: float,

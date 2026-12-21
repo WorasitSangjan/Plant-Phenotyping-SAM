@@ -17,7 +17,7 @@ from typing import Dict, List, Tuple, Optional
 import sys
 import pickle
 
-sys.path.append(str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).parent.parent))
 from config import Config, load_pot_centers, get_image_pairs
 
 # Import SAM
@@ -34,7 +34,7 @@ class SAMPlantSegmenter:
     
     def __init__(self, sam_checkpoint: Optional[str] = None):
         """Initialize SAM segmenter"""
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.device = Config.get_device()
         print(f"Using device: {self.device}")
         
         # Load SAM model
@@ -50,7 +50,7 @@ class SAMPlantSegmenter:
     
     def _download_sam_checkpoint(self) -> str:
         """Download SAM checkpoint if not exists"""
-        checkpoint_path = Path("/home/claude") / Config.SAM_CHECKPOINT
+        checkpoint_path = Config._ROOT / Config.SAM_CHECKPOINT
         
         if not checkpoint_path.exists():
             print("Downloading SAM checkpoint...")

@@ -15,14 +15,14 @@ from pathlib import Path
 import argparse
 import sys
 
-sys.path.append(str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).parent.parent))
 from config import Config, save_pot_centers
 
 
-def detect_pots_hough(image_path: Path, 
-                      min_radius: int = 60, 
-                      max_radius: int = 120,
-                      min_dist: int = 100) -> list:
+def detect_pots_hough(image_path: Path,
+                      min_radius: int = 150,
+                      max_radius: int = 350,
+                      min_dist: int = 400) -> list:
     """Detect pot centers using Hough Circle Transform"""
     # Load image
     img = cv2.imread(str(image_path))
@@ -179,7 +179,7 @@ def main():
     parser.add_argument(
         '--image', '-i',
         type=str,
-        required=True,
+        default=None,
         help='Reference image name (e.g., rgb_061325.jpg)'
     )
     parser.add_argument(
@@ -210,7 +210,10 @@ def main():
     args = parser.parse_args()
     
     # Find image
-    image_path = Config.DATA_DIR / args.image
+    if args.image:
+        image_path = Config.DATA_DIR / args.image
+    else:
+        image_path = Config.DATA_DIR / "rgb_061325.jpg"
     if not image_path.exists():
         print(f"Error: Image not found: {image_path}")
         return

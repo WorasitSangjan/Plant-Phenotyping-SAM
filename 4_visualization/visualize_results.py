@@ -10,12 +10,14 @@ Version: 1.0
 
 import pandas as pd
 import numpy as np
+import matplotlib
+matplotlib.use('Agg')  # Non-interactive backend — works on Mac, Windows, and headless
 import matplotlib.pyplot as plt
 import seaborn as sns
 from pathlib import Path
 import sys
 
-sys.path.append(str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).parent.parent))
 from config import Config
 
 

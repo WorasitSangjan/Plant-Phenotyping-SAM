@@ -1,190 +1,364 @@
 """
-Interactive pot center annotation tool
+Grid-aware pot annotation tool (v2 format)
 
-Usage:
-    python 01_annotate_pots.py
+Loads auto-detected pot centers and allows manual correction.
 
-Instructions:
-    - Left click: Add pot center
-    - Right click: Remove nearest pot center
-    - Press 'n': Next image
-    - Press 'p': Previous image
-    - Press 's': Save and continue
-    - Press 'q': Save and quit
+Display:
+  Green circle + crosshair  = detected pot center (plant ID shown)
+  Red dashed circle         = estimated EMPTY grid position (click to fill)
+  Orange rectangle          = color calibration pad
+
+Controls:
+  Left click near red ghost  → fill that grid position with clicked point
+  Left click near green dot  → move it to clicked point
+  Right click near green dot → delete it (mark position as empty)
+  c                          → toggle color pad drawing mode (then drag rectangle)
+  n / p                      → next / previous image
+  s                          → save
+  q or ESC                   → save and quit
 
 Author: Worasit Sangjan
-Date Created: 29 January 2026
-Version: 1.2   
 """
 
 import cv2
 import numpy as np
 from pathlib import Path
-from typing import List, Tuple, Dict
 import sys
 
-sys.path.append(str(Path(__file__).parent))
-from config import Config, save_pot_centers, load_pot_centers, get_image_pairs
+sys.path.insert(0, str(Path(__file__).parent.parent))
+from config import Config, save_pot_centers_v2, load_pot_centers_v2
+
+MAX_ROWS = 4
+MAX_COLS = 8
+MAX_DISPLAY_W = 1400
+SNAP_RADIUS = 100   # px in display coords — how far a click can be from a ghost
 
 
-class PotAnnotator:
-    """Interactive tool for annotating pot centers"""
-    
-    def __init__(self, image_paths: List[Path]):
+# ── Grid geometry helpers ──────────────────────────────────────────────────────
+
+def estimate_all_positions(grid: list, max_rows: int, max_cols: int):
+    """
+    Fit an affine model through detected centers and predict all 32 positions.
+    Returns a list of (x, y) for every grid slot (detected or not).
+    Returns list of None if not enough points to fit.
+    """
+    known = []
+    for idx, center in enumerate(grid):
+        if center is not None:
+            row = idx // max_cols
+            col = idx % max_cols
+            known.append((col, row, center[0], center[1]))
+
+    if len(known) < 3:
+        return [None] * (max_rows * max_cols)
+
+    cols_k = np.array([k[0] for k in known], dtype=float)
+    rows_k = np.array([k[1] for k in known], dtype=float)
+    xs_k   = np.array([k[2] for k in known], dtype=float)
+    ys_k   = np.array([k[3] for k in known], dtype=float)
+
+    A = np.column_stack([cols_k, rows_k, np.ones(len(known))])
+    cx, *_ = np.linalg.lstsq(A, xs_k, rcond=None)
+    cy, *_ = np.linalg.lstsq(A, ys_k, rcond=None)
+
+    positions = []
+    for idx in range(max_rows * max_cols):
+        row = idx // max_cols
+        col = idx % max_cols
+        x = int(cx[0] * col + cx[1] * row + cx[2])
+        y = int(cy[0] * col + cy[1] * row + cy[2])
+        positions.append((x, y))
+    return positions
+
+
+def nearest_grid_idx(ox: int, oy: int, positions: list, grid: list,
+                     only_null: bool = False, only_detected: bool = False) -> tuple:
+    """Return (grid_idx, distance) of nearest grid position to (ox, oy)."""
+    best_idx, best_dist = -1, float('inf')
+    for idx, pos in enumerate(positions):
+        if pos is None:
+            continue
+        if only_null and grid[idx] is not None:
+            continue
+        if only_detected and grid[idx] is None:
+            continue
+        d = np.sqrt((pos[0] - ox)**2 + (pos[1] - oy)**2)
+        if d < best_dist:
+            best_dist, best_idx = d, idx
+    return best_idx, best_dist
+
+
+# ── Annotator class ────────────────────────────────────────────────────────────
+
+class PotAnnotatorV2:
+    def __init__(self, image_paths: list, data: dict):
         self.image_paths = image_paths
+        self.data = data
         self.current_idx = 0
-        self.pot_centers: Dict[str, List[Tuple[int, int]]] = {}
-        self.window_name = "Pot Center Annotation"
-        self.display_img = None
-        
-        # Try to load existing annotations
-        self.save_path = Config.OUTPUT_DIR / "pot_centers.json"
-        if self.save_path.exists():
-            print(f"Loading existing annotations from {self.save_path}")
-            self.pot_centers = load_pot_centers(self.save_path)
-        
-    def mouse_callback(self, event, x, y, flags, param):
-        """Handle mouse events"""
-        image_name = self.image_paths[self.current_idx].name
-        
-        if event == cv2.EVENT_LBUTTONDOWN:
-            # Add pot center
-            if image_name not in self.pot_centers:
-                self.pot_centers[image_name] = []
-            self.pot_centers[image_name].append((x, y))
-            self.redraw()
-            print(f"Added pot at ({x}, {y}) - Total: {len(self.pot_centers[image_name])}")
-            
-        elif event == cv2.EVENT_RBUTTONDOWN:
-            # Remove nearest pot center
-            if image_name in self.pot_centers and self.pot_centers[image_name]:
-                centers = np.array(self.pot_centers[image_name])
-                distances = np.sqrt(((centers - [x, y]) ** 2).sum(axis=1))
-                nearest_idx = distances.argmin()
-                
-                if distances[nearest_idx] < 50:  # Within 50 pixels
-                    removed = self.pot_centers[image_name].pop(nearest_idx)
-                    self.redraw()
-                    print(f"Removed pot at {removed} - Total: {len(self.pot_centers[image_name])}")
-    
-    def redraw(self):
-        """Redraw the current image with annotations"""
-        image_path = self.image_paths[self.current_idx]
-        image_name = image_path.name
-        
-        # Load image
-        img = cv2.imread(str(image_path))
-        if img is None:
-            print(f"Error loading {image_path}")
-            return
-        
-        # Resize if too large
-        max_display_size = 1200
+        self.window = "Pot Annotation (v2)"
+
+        # Color pad drawing state
+        self.pad_mode = False
+        self.pad_start = None          # original-image coords
+        self.pad_preview_end = None    # for live preview
+
+        self.scale = 1.0              # display scale factor
+
+    # ── Data access ───────────────────────────────────────────────────────────
+
+    def img_name(self) -> str:
+        return self.image_paths[self.current_idx].name
+
+    def img_path(self) -> Path:
+        return self.image_paths[self.current_idx]
+
+    def ensure_entry(self):
+        name = self.img_name()
+        if name not in self.data:
+            self.data[name] = {
+                'rows': MAX_ROWS, 'cols': MAX_COLS,
+                'centers': [None] * (MAX_ROWS * MAX_COLS),
+                'color_pad': None
+            }
+
+    def grid(self) -> list:
+        self.ensure_entry()
+        return self.data[self.img_name()]['centers']
+
+    def color_pad(self):
+        self.ensure_entry()
+        return self.data[self.img_name()].get('color_pad')
+
+    def set_color_pad(self, corners):
+        self.ensure_entry()
+        self.data[self.img_name()]['color_pad'] = corners
+
+    # ── Display ───────────────────────────────────────────────────────────────
+
+    def to_display(self, x, y):
+        return int(x * self.scale), int(y * self.scale)
+
+    def to_original(self, x, y):
+        return int(x / self.scale), int(y / self.scale)
+
+    def redraw(self, preview_end=None):
+        img = cv2.imread(str(self.img_path()))
         h, w = img.shape[:2]
-        if max(h, w) > max_display_size:
-            scale = max_display_size / max(h, w)
-            img = cv2.resize(img, None, fx=scale, fy=scale)
-        
-        self.display_img = img.copy()
-        
-        # Draw existing pot centers
-        if image_name in self.pot_centers:
-            for i, (cx, cy) in enumerate(self.pot_centers[image_name]):
-                # Draw circle
-                cv2.circle(self.display_img, (cx, cy), 8, (0, 255, 0), 2)
-                # Draw cross
-                cv2.line(self.display_img, (cx-15, cy), (cx+15, cy), (0, 255, 0), 1)
-                cv2.line(self.display_img, (cx, cy-15), (cx, cy+15), (0, 255, 0), 1)
-                # Draw number
-                cv2.putText(self.display_img, str(i+1), (cx+12, cy-12),
-                           cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 255, 0), 1)
-        
-        # Draw info text
-        n_pots = len(self.pot_centers.get(image_name, []))
-        info_text = f"Image {self.current_idx + 1}/{len(self.image_paths)}: {image_name} | Pots: {n_pots}"
-        cv2.putText(self.display_img, info_text, (10, 30),
-                   cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
-        
-        instructions = "Left: add | Right: remove | n: next | p: prev | s: save | q: quit"
-        cv2.putText(self.display_img, instructions, (10, 60),
-                   cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
-        
-        cv2.imshow(self.window_name, self.display_img)
-    
-    def next_image(self):
-        """Move to next image"""
-        if self.current_idx < len(self.image_paths) - 1:
-            self.current_idx += 1
+        self.scale = min(1.0, MAX_DISPLAY_W / w)
+        vis = cv2.resize(img, None, fx=self.scale, fy=self.scale)
+
+        grid = self.grid()
+        positions = estimate_all_positions(grid, MAX_ROWS, MAX_COLS)
+        n_detected = sum(1 for c in grid if c is not None)
+
+        # ── Ghost circles (empty positions) ──────────────────────────────────
+        for idx, (center, pos) in enumerate(zip(grid, positions)):
+            if center is None and pos is not None:
+                dx, dy = self.to_display(*pos)
+                # Dashed red circle approximated with arc segments
+                for angle in range(0, 360, 20):
+                    a1 = np.deg2rad(angle)
+                    a2 = np.deg2rad(angle + 10)
+                    r = 12
+                    cv2.line(vis,
+                             (dx + int(r*np.cos(a1)), dy + int(r*np.sin(a1))),
+                             (dx + int(r*np.cos(a2)), dy + int(r*np.sin(a2))),
+                             (0, 60, 220), 1)
+                cv2.putText(vis, str(idx + 1), (dx + 8, dy - 8),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.3, (0, 60, 220), 1)
+
+        # ── Detected pots ─────────────────────────────────────────────────────
+        for idx, center in enumerate(grid):
+            if center is not None:
+                dx, dy = self.to_display(*center)
+                cv2.circle(vis, (dx, dy), 8, (0, 255, 0), 2)
+                cv2.line(vis, (dx-14, dy), (dx+14, dy), (0, 255, 0), 1)
+                cv2.line(vis, (dx, dy-14), (dx, dy+14), (0, 255, 0), 1)
+                cv2.putText(vis, str(idx + 1), (dx + 10, dy - 8),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.35, (0, 255, 0), 1)
+
+        # ── Color pad ─────────────────────────────────────────────────────────
+        pad = self.color_pad()
+        if pad:
+            pts = np.array([self.to_display(*p) for p in pad], dtype=np.int32)
+            cv2.polylines(vis, [pts], True, (0, 165, 255), 2)
+            cv2.putText(vis, "COLOR PAD", (pts[0][0], pts[0][1] - 8),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 165, 255), 2)
+
+        # Live preview while dragging pad rectangle
+        if self.pad_mode and self.pad_start and preview_end:
+            sx, sy = self.to_display(*self.pad_start)
+            ex, ey = preview_end
+            cv2.rectangle(vis, (min(sx,ex), min(sy,ey)),
+                          (max(sx,ex), max(sy,ey)), (0, 165, 255), 2)
+
+        # ── Info bar ──────────────────────────────────────────────────────────
+        mode_str = "  [COLOR PAD MODE — drag to draw rectangle]" if self.pad_mode else ""
+        pad_str  = "found" if pad else "missing"
+        info = (f"[{self.current_idx+1}/{len(self.image_paths)}] "
+                f"{self.img_name()}  |  {n_detected}/{MAX_ROWS*MAX_COLS} pots  |"
+                f"  pad: {pad_str}{mode_str}")
+        cv2.putText(vis, info, (10, 28),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.58, (0, 255, 255), 2)
+
+        hint = ("LClick=add/move  RClick=delete  c=color-pad  n/p=nav  s=save  q=quit")
+        cv2.putText(vis, hint, (10, 52),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.42, (200, 200, 200), 1)
+
+        cv2.imshow(self.window, vis)
+
+    # ── Mouse callback ────────────────────────────────────────────────────────
+
+    def mouse_callback(self, event, dx, dy, flags, param):
+        ox, oy = self.to_original(dx, dy)   # original-image coordinates
+        grid     = self.grid()
+        positions = estimate_all_positions(grid, MAX_ROWS, MAX_COLS)
+
+        # ── Color pad drawing mode ────────────────────────────────────────────
+        if self.pad_mode:
+            if event == cv2.EVENT_LBUTTONDOWN:
+                self.pad_start = (ox, oy)
+            elif event == cv2.EVENT_MOUSEMOVE and self.pad_start:
+                self.redraw(preview_end=(dx, dy))
+            elif event == cv2.EVENT_LBUTTONUP and self.pad_start:
+                x1, y1 = self.pad_start
+                x2, y2 = ox, oy
+                self.set_color_pad([
+                    [min(x1,x2), min(y1,y2)],
+                    [max(x1,x2), min(y1,y2)],
+                    [max(x1,x2), max(y1,y2)],
+                    [min(x1,x2), max(y1,y2)],
+                ])
+                self.pad_start = None
+                self.pad_mode  = False
+                print("Color pad marked")
+                self.redraw()
+            return
+
+        # ── Left click: add or move a pot center ──────────────────────────────
+        if event == cv2.EVENT_LBUTTONDOWN:
+            snap_r = int(SNAP_RADIUS / self.scale)   # in original px
+
+            # First try: snap to nearest detected dot (move it)
+            det_idx, det_dist = nearest_grid_idx(ox, oy, positions, grid,
+                                                  only_detected=True)
+            # Second try: snap to nearest ghost (fill it)
+            null_idx, null_dist = nearest_grid_idx(ox, oy, positions, grid,
+                                                    only_null=True)
+
+            if det_dist <= null_dist and det_dist < snap_r:
+                # Move existing dot
+                grid[det_idx] = [ox, oy]
+                print(f"Moved plant {det_idx+1} → ({ox}, {oy})")
+            elif null_dist < snap_r:
+                # Fill empty slot
+                grid[null_idx] = [ox, oy]
+                print(f"Added plant {null_idx+1} at ({ox}, {oy})")
+            else:
+                print(f"Click too far from any grid position (nearest: {min(det_dist,null_dist):.0f}px)")
+
             self.redraw()
-    
-    def prev_image(self):
-        """Move to previous image"""
-        if self.current_idx > 0:
-            self.current_idx -= 1
-            self.redraw()
-    
-    def save(self):
-        """Save current annotations"""
-        Config.ensure_output_dir()
-        save_pot_centers(self.pot_centers, self.save_path)
-    
+
+        # ── Right click: delete nearest detected dot ──────────────────────────
+        elif event == cv2.EVENT_RBUTTONDOWN:
+            det_idx, det_dist = nearest_grid_idx(ox, oy, positions, grid,
+                                                  only_detected=True)
+            snap_r = int(SNAP_RADIUS / self.scale)
+            if det_idx >= 0 and det_dist < snap_r:
+                grid[det_idx] = None
+                print(f"Removed plant {det_idx+1}")
+                self.redraw()
+
+    # ── Main loop ─────────────────────────────────────────────────────────────
+
     def run(self):
-        """Run the annotation tool"""
-        cv2.namedWindow(self.window_name)
-        cv2.setMouseCallback(self.window_name, self.mouse_callback)
-        
+        cv2.namedWindow(self.window, cv2.WINDOW_NORMAL)
+        cv2.setMouseCallback(self.window, self.mouse_callback)
         self.redraw()
-        
+
         print("\n" + "="*60)
-        print("Pot Center Annotation Tool")
+        print("Pot Annotation Tool (v2 — grid-aware)")
         print("="*60)
-        print("Controls:")
-        print("  Left click: Add pot center")
-        print("  Right click: Remove nearest pot center")
-        print("  'n': Next image")
-        print("  'p': Previous image")
-        print("  's': Save annotations")
-        print("  'q': Save and quit")
+        print("  Left click  : add/move pot center (snaps to grid position)")
+        print("  Right click : remove nearest pot center")
+        print("  c           : draw color pad rectangle")
+        print("  n / p       : next / previous image")
+        print("  s           : save")
+        print("  q / ESC     : save and quit")
+        print("  Green dots  : detected pots")
+        print("  Blue rings  : estimated empty positions (click to fill)")
+        print("  Orange box  : color calibration pad")
         print("="*60 + "\n")
-        
+
         while True:
-            key = cv2.waitKey(1) & 0xFF
-            
+            key = cv2.waitKey(20) & 0xFF
             if key == ord('n'):
-                self.next_image()
+                if self.current_idx < len(self.image_paths) - 1:
+                    self.current_idx += 1
+                    self.pad_mode = False
+                    self.pad_start = None
+                    self.redraw()
             elif key == ord('p'):
-                self.prev_image()
+                if self.current_idx > 0:
+                    self.current_idx -= 1
+                    self.pad_mode = False
+                    self.pad_start = None
+                    self.redraw()
             elif key == ord('s'):
                 self.save()
-            elif key == ord('q'):
+            elif key == ord('c'):
+                self.pad_mode = not self.pad_mode
+                self.pad_start = None
+                mode = "ON — drag to mark color pad" if self.pad_mode else "OFF"
+                print(f"Color pad mode: {mode}")
+                self.redraw()
+            elif key in [ord('q'), 27]:
                 self.save()
                 break
-            elif key == 27:  # ESC
-                self.save()
-                break
-        
+
         cv2.destroyAllWindows()
 
+    def save(self):
+        Config.ensure_output_dir()
+        filepath = Config.OUTPUT_DIR / "pot_centers.json"
+        save_pot_centers_v2(self.data, filepath)
+
+
+# ── Entry point ────────────────────────────────────────────────────────────────
 
 def main():
-    """Main function"""
     Config.ensure_output_dir()
-    
-    # Get all RGB images for annotation
-    # (We'll use RGB for annotation, then apply to both RGB and NIR)
-    rgb_images = sorted(Config.DATA_DIR.glob(Config.RGB_PATTERN))
-    
-    if not rgb_images:
-        print(f"No images found matching pattern {Config.RGB_PATTERN} in {Config.DATA_DIR}")
+
+    # All images: RGB and NIR, sorted by date then type (RGB first)
+    rgb_imgs = sorted(Config.DATA_DIR.glob(Config.RGB_PATTERN))
+    nir_imgs = sorted(Config.DATA_DIR.glob(Config.NIR_PATTERN))
+
+    # Interleave: rgb_061325, nir_061325, rgb_061925, nir_061925, ...
+    all_images = []
+    for rgb in rgb_imgs:
+        date_code = rgb.stem.split('_')[1]
+        all_images.append(rgb)
+        nir = Config.DATA_DIR / f"nir_{date_code}.jpg"
+        if nir.exists():
+            all_images.append(nir)
+
+    if not all_images:
+        print(f"No images found in {Config.DATA_DIR}")
         return
-    
-    print(f"Found {len(rgb_images)} RGB images to annotate")
-    
-    annotator = PotAnnotator(rgb_images)
+
+    # Load existing pot center data
+    pot_file = Config.OUTPUT_DIR / "pot_centers.json"
+    if pot_file.exists():
+        data = load_pot_centers_v2(pot_file)
+        print(f"Loaded data for {len(data)} images")
+    else:
+        data = {}
+        print("No existing pot centers found — starting fresh")
+
+    print(f"Loaded {len(all_images)} images (RGB + NIR)")
+    annotator = PotAnnotatorV2(all_images, data)
     annotator.run()
-    
-    print("\nAnnotation complete!")
-    print(f"Annotations saved to: {annotator.save_path}")
+    print("Done.")
 
 
 if __name__ == "__main__":

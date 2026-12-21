@@ -20,7 +20,7 @@ from typing import Dict, List, Tuple
 import pickle
 import sys
 
-sys.path.append(str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).parent.parent))
 from config import Config
 
 
@@ -280,7 +280,7 @@ def process_all_masks(mask_dir: Path,
             
             # Add metadata
             traits['date'] = date
-            traits['image_date'] = mask_data['rgb_image'].split('_')[-1].replace('.jpg', '')
+            traits['image_date'] = Path(mask_data['rgb_image']).stem.split('_')[-1]
             
             all_traits.append(traits)
         
